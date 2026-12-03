@@ -1,13 +1,18 @@
 package cmd
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/LottieHQ/bifrost/internal/discovery"
 )
@@ -307,5 +312,123 @@ func TestFindClientUsesHomebrewKeg(t *testing.T) {
 	got, err := findClient("psql", "libpq")
 	if err != nil || got != psql {
 		t.Errorf("findClient = %q, %v; want %q", got, err, psql)
+	}
+}
+
+func TestForwardTCP(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = upstream.Close() })
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		// Replies only after the client half-closes, so the close must be passed on.
+		data, _ := io.ReadAll(conn)
+		_, _ = conn.Write(append([]byte("echo:"), data...))
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- forwardTCP(ctx, ln, upstream.Addr().String()) }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil || string(got) != "echo:hello" {
+		t.Errorf("through the tunnel got %q, %v; want echo:hello", got, err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("forwardTCP after cancel = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwardTCP did not stop on cancel")
+	}
+	if c, err := net.Dial("tcp", ln.Addr().String()); err == nil {
+		_ = c.Close()
+		t.Error("listener still open after cancel")
+	}
+}
+
+func TestListenTunnelPortInUse(t *testing.T) {
+	// Both a loopback and a wildcard listener must be refused.
+	for _, addr := range []string{"127.0.0.1:0", ":0"} {
+		busy, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := busy.Addr().(*net.TCPAddr).Port
+		for name, call := range map[string]func() (net.Listener, error){
+			"--port":        func() (net.Listener, error) { return listenTunnel(strconv.Itoa(port), 5432) },
+			"database port": func() (net.Listener, error) { return listenTunnel("", int32(port)) },
+		} {
+			ln, err := call()
+			if err == nil {
+				_ = ln.Close()
+				t.Errorf("%s busy on %s: want an error", name, addr)
+			} else if !strings.Contains(err.Error(), "already in use") || !strings.Contains(err.Error(), strconv.Itoa(port)) {
+				t.Errorf("%s busy on %s: err = %v, want it to name the port as in use", name, addr, err)
+			}
+		}
+		_ = busy.Close()
+	}
+}
+
+func TestListenTunnelIsLoopbackOnly(t *testing.T) {
+	free, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := free.Addr().(*net.TCPAddr).Port
+	_ = free.Close()
+
+	ln, err := listenTunnel(strconv.Itoa(port), 5432)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	if addr := ln.Addr().(*net.TCPAddr); !addr.IP.IsLoopback() || addr.Port != port {
+		t.Errorf("listening on %s, want loopback port %d", addr, port)
+	}
+}
+
+func TestTunnelFlagExclusive(t *testing.T) {
+	for _, other := range []string{"print", "gui", "list"} {
+		t.Run(other, func(t *testing.T) {
+			set := func(name, value string) {
+				f := tailscaleCmd.Flags().Lookup(name)
+				if err := tailscaleCmd.Flags().Set(name, value); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = f.Value.Set(f.DefValue); f.Changed = false })
+			}
+			set("tunnel", "true")
+			set(other, "true")
+			if err := tailscaleCmd.ValidateFlagGroups(); err == nil {
+				t.Errorf("--tunnel with --%s: want an error", other)
+			}
+		})
 	}
 }
