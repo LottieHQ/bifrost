@@ -50,7 +50,7 @@ With no database named, pick one from the databases your device can reach.
 
 With --tunnel, no client runs. Bifrost listens on 127.0.0.1 (the database port, or
 --port) and forwards TCP to the database until Ctrl-C. For Postgres, the IAM token
-is copied to the clipboard and not printed. For MySQL, log in as root with your own
+is copied to the clipboard and printed in the psql command. For MySQL, log in as root with your own
 copy of the password. A Postgres token expires after 15 minutes: open connections
 stay up, but for a new one after that, run the command again.
 
@@ -466,11 +466,6 @@ func postgresPrintLine(conninfo, token string) string {
 	return fmt.Sprintf("PGPASSWORD='%s' psql \"%s\"", token, conninfo)
 }
 
-// tunnelPostgresLine reads the token from the clipboard, so it is never printed.
-func tunnelPostgresLine(conninfo string) string {
-	return fmt.Sprintf("PGPASSWORD=\"$(pbpaste)\" psql \"%s\"", conninfo)
-}
-
 func printHowToConnect(line string) {
 	fmt.Printf("\nConnect from another terminal:\n\n  %s\n\n", line)
 }
@@ -555,14 +550,13 @@ func connectTailnetPostgres(ctx context.Context, db discovery.Resource, host, ss
 	conninfo := postgresConninfo(host, db.Port, user)
 
 	if gui {
-		// The token goes only to the clipboard, never to the terminal or a log.
+		// --gui sends the token only to the clipboard, never to the terminal or a log.
 		tokenNote := fmt.Sprintf("(copied; expires %s)", expires)
 		if err := clipboard.WriteAll(iamToken); err != nil {
-			// A tunnel with no token cannot be logged in to.
-			if tunnel {
-				fail("cannot copy the token to the clipboard: %v (use --print without --tunnel)", err)
-			}
 			tokenNote = "(clipboard unavailable; run again with --print instead)"
+			if tunnel {
+				tokenNote = "(clipboard unavailable; copy it from the command below)"
+			}
 		}
 		printGUIFields([][2]string{
 			{"Host", clientHost},
@@ -573,7 +567,8 @@ func connectTailnetPostgres(ctx context.Context, db discovery.Resource, host, ss
 			{"SSL", "require"},
 		})
 		if tunnel {
-			printHowToConnect(tunnelPostgresLine(postgresConninfo(clientHost, clientPort, user)))
+			// The token is printed: copying the command replaces it on the clipboard.
+			printHowToConnect(postgresPrintLine(postgresConninfo(clientHost, clientPort, user), iamToken))
 		}
 		return
 	}
