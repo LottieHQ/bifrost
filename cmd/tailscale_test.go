@@ -414,6 +414,14 @@ func TestListenTunnelIsLoopbackOnly(t *testing.T) {
 	}
 }
 
+func TestTunnelPostgresLine(t *testing.T) {
+	got := tunnelPostgresLine(postgresConninfo("127.0.0.1", 15432, "a.user"))
+	want := `PGPASSWORD="$(pbpaste)" psql "host=127.0.0.1 port=15432 user=a.user dbname=postgres sslmode=require"`
+	if got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 func TestTunnelFlagExclusive(t *testing.T) {
 	for _, other := range []string{"print", "gui", "list"} {
 		t.Run(other, func(t *testing.T) {

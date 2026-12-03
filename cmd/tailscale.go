@@ -205,6 +205,9 @@ bifrost tailscale --env stg --list`,
 			fail("%s has engine %q, which bifrost tailscale does not support", db.TailnetName, db.Engine)
 		}
 		if ln != nil {
+			if kind == "mysql" {
+				printHowToConnect(strings.Join(mysqlArgs(clientHost, clientPort), " "))
+			}
 			runTunnel(ln, host, db.Port)
 		}
 	},
@@ -463,6 +466,15 @@ func postgresPrintLine(conninfo, token string) string {
 	return fmt.Sprintf("PGPASSWORD='%s' psql \"%s\"", token, conninfo)
 }
 
+// tunnelPostgresLine reads the token from the clipboard, so it is never printed.
+func tunnelPostgresLine(conninfo string) string {
+	return fmt.Sprintf("PGPASSWORD=\"$(pbpaste)\" psql \"%s\"", conninfo)
+}
+
+func printHowToConnect(line string) {
+	fmt.Printf("\nConnect from another terminal:\n\n  %s\n\n", line)
+}
+
 // homebrewPrefixes are where Homebrew keeps keg-only formulae (Apple silicon, then
 // Intel). libpq and mysql-client are keg-only, so `brew install` does not put
 // psql or mysql on PATH. A variable so tests can point it elsewhere.
@@ -560,6 +572,9 @@ func connectTailnetPostgres(ctx context.Context, db discovery.Resource, host, ss
 			{"Password", tokenNote},
 			{"SSL", "require"},
 		})
+		if tunnel {
+			printHowToConnect(tunnelPostgresLine(postgresConninfo(clientHost, clientPort, user)))
+		}
 		return
 	}
 
