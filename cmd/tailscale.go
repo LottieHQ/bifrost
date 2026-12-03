@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -28,7 +30,9 @@ import (
 const tailscaleAppCLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 
 const (
-	reachTimeout       = 2 * time.Second
+	reachTimeout = 2 * time.Second
+	// A forwarded connection waits as long as a client would, not as long as a probe.
+	tunnelDialTimeout  = 30 * time.Second
 	notReachableReason = "no grant, or your device fails the posture check"
 	prdNotOnTailnet    = "Production databases are not on the tailnet yet"
 )
@@ -44,9 +48,16 @@ var tailscaleCmd = &cobra.Command{
 Databases are those tagged bifrost:tailnet-name in the AWS accounts you hold an SSO role in.
 With no database named, pick one from the databases your device can reach.
 
+With --tunnel, no client runs. Bifrost listens on 127.0.0.1 (the database port, or
+--port) and forwards TCP to the database until Ctrl-C. For Postgres, the IAM token
+is copied to the clipboard and not printed. For MySQL, log in as root with your own
+copy of the password. A Postgres token expires after 15 minutes: open connections
+stay up, but for a new one after that, run the command again.
+
 For example:
 bifrost tailscale
 bifrost tailscale <name> --print
+bifrost tailscale <name> --tunnel --port 15432
 bifrost tailscale --env stg --list`,
 	Hidden: true,
 	Args:   cobra.MaximumNArgs(1),
@@ -56,6 +67,8 @@ bifrost tailscale --env stg --list`,
 		guiFlag, _ := cmd.Flags().GetBool("gui")
 		listFlag, _ := cmd.Flags().GetBool("list")
 		suFlag, _ := cmd.Flags().GetBool("su")
+		tunnelFlag, _ := cmd.Flags().GetBool("tunnel")
+		portFlag, _ := cmd.Flags().GetString("port")
 		ssoProfileFlag, _ := cmd.Flags().GetString("sso-profile")
 		refreshFlag, _ := cmd.Flags().GetBool("refresh")
 
@@ -72,6 +85,14 @@ bifrost tailscale --env stg --list`,
 		}
 		if listFlag && name != "" {
 			fail("--list takes no database name")
+		}
+		if portFlag != "" {
+			if !tunnelFlag {
+				fail("--port applies to --tunnel only")
+			}
+			if err := validatePort(portFlag); err != nil {
+				fail("%v", err)
+			}
 		}
 
 		suffix, err := tailnetSuffix()
@@ -157,17 +178,34 @@ bifrost tailscale --env stg --list`,
 		}
 
 		host := tailnetHost(db, suffix)
-		switch engineKind(db.Engine) {
+		kind := engineKind(db.Engine)
+		// Listen before any token is made, so a busy port leaves the clipboard alone.
+		var ln net.Listener
+		// Where a client connects: the database, or the tunnel's local end.
+		clientHost, clientPort := host, db.Port
+		if tunnelFlag && kind != "" {
+			ln, err = listenTunnel(portFlag, db.Port)
+			if err != nil {
+				fail("%v", err)
+			}
+			clientHost, clientPort = "127.0.0.1", listenerPort(ln)
+		}
+		// A tunnel runs no client, so it shows the same fields as --gui.
+		fields := guiFlag || tunnelFlag
+		switch kind {
 		case "postgres":
 			// --su skips the question; without a terminal, the default is your own IAM user.
-			connectTailnetPostgres(ctx, db, host, ssoRegion, token, suFlag, !suFlag && stdinIsTerminal(), printFlag, guiFlag)
+			connectTailnetPostgres(ctx, db, host, ssoRegion, token, suFlag, !suFlag && stdinIsTerminal(), printFlag, fields, tunnelFlag, clientHost, clientPort)
 		case "mysql":
 			if suFlag {
 				fail("--su applies to Postgres databases only")
 			}
-			connectTailnetMySQL(host, db.Port, printFlag, guiFlag)
+			connectTailnetMySQL(clientHost, clientPort, printFlag, fields)
 		default:
 			fail("%s has engine %q, which bifrost tailscale does not support", db.TailnetName, db.Engine)
+		}
+		if ln != nil {
+			runTunnel(ln, host, db.Port)
 		}
 	},
 }
@@ -180,6 +218,11 @@ func init() {
 	tailscaleCmd.Flags().Bool("gui", false, "Print connection fields for a GUI client and copy the Postgres token to the clipboard")
 	tailscaleCmd.Flags().Bool("list", false, "List the databases reachable now, one per line")
 	tailscaleCmd.Flags().Bool("su", false, "Postgres: connect as su-<user> without asking")
+	tailscaleCmd.Flags().Bool("tunnel", false, "Forward a port on 127.0.0.1 to the database until Ctrl-C, instead of running a client")
+	tailscaleCmd.Flags().StringP("port", "p", "", "Local port for --tunnel (default: the database port)")
+	for _, other := range []string{"print", "gui", "list"} {
+		tailscaleCmd.MarkFlagsMutuallyExclusive("tunnel", other)
+	}
 	tailscaleCmd.Flags().String("sso-profile", "", "SSO profile to use for authentication")
 	tailscaleCmd.Flags().Bool("refresh", false, "Force re-discovery of databases (ignore cache)")
 }
@@ -470,7 +513,7 @@ func stdinIsTerminal() bool {
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
-func connectTailnetPostgres(ctx context.Context, db discovery.Resource, host, ssoRegion string, token *ssooidc.CreateTokenOutput, su, askUser, printOnly, gui bool) {
+func connectTailnetPostgres(ctx context.Context, db discovery.Resource, host, ssoRegion string, token *ssooidc.CreateTokenOutput, su, askUser, printOnly, gui, tunnel bool, clientHost string, clientPort int32) {
 	awsCfg, err := discovery.BuildAWSConfig(ctx, ssoRegion, token, db.AccountID, db.RoleName, db.Region)
 	if err != nil {
 		fail("Error creating AWS config: %v", err)
@@ -503,11 +546,15 @@ func connectTailnetPostgres(ctx context.Context, db discovery.Resource, host, ss
 		// The token goes only to the clipboard, never to the terminal or a log.
 		tokenNote := fmt.Sprintf("(copied; expires %s)", expires)
 		if err := clipboard.WriteAll(iamToken); err != nil {
-			tokenNote = "(clipboard unavailable; run again with --print)"
+			// A tunnel with no token cannot be logged in to.
+			if tunnel {
+				fail("cannot copy the token to the clipboard: %v (use --print without --tunnel)", err)
+			}
+			tokenNote = "(clipboard unavailable; run again with --print instead)"
 		}
 		printGUIFields([][2]string{
-			{"Host", host},
-			{"Port", fmt.Sprintf("%d", db.Port)},
+			{"Host", clientHost},
+			{"Port", fmt.Sprintf("%d", clientPort)},
 			{"User", user},
 			{"Database", "postgres"},
 			{"Password", tokenNote},
@@ -583,6 +630,82 @@ func connectTailnetMySQL(host string, port int32, printOnly, gui bool) {
 	}
 	fmt.Fprintln(os.Stderr, "🐬 Enter the root password when mysql asks for it.")
 	execClient(c)
+}
+
+// listenTunnel opens the --tunnel listener on loopback only. An empty port means
+// the database port.
+func listenTunnel(port string, dbPort int32) (net.Listener, error) {
+	if port == "" {
+		port = fmt.Sprintf("%d", dbPort)
+	}
+	// validatePort also catches a wildcard listener, which a 127.0.0.1 bind would shadow.
+	err := validatePort(port)
+	var ln net.Listener
+	if err == nil {
+		ln, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot listen on 127.0.0.1:%s: %w (choose another with --port)", port, err)
+	}
+	return ln, nil
+}
+
+func listenerPort(ln net.Listener) int32 {
+	return int32(ln.Addr().(*net.TCPAddr).Port)
+}
+
+// runTunnel forwards until Ctrl-C or SIGTERM.
+func runTunnel(ln net.Listener, host string, port int32) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	target := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	fmt.Fprintf(os.Stderr, "🔗 Forwarding %s to %s. Press Ctrl-C to stop.\n", ln.Addr(), target)
+	if err := forwardTCP(ctx, ln, target); err != nil {
+		fail("tunnel stopped: %v", err)
+	}
+}
+
+// forwardTCP pipes each connection accepted on ln to target until ctx is done.
+// Open connections are not drained: they close when Bifrost exits.
+func forwardTCP(ctx context.Context, ln net.Listener, target string) error {
+	defer context.AfterFunc(ctx, func() { _ = ln.Close() })()
+	for {
+		client, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go pipe(client, target)
+	}
+}
+
+func pipe(client net.Conn, target string) {
+	defer func() { _ = client.Close() }()
+	server, err := net.DialTimeout("tcp", target, tunnelDialTimeout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "⚠️  could not connect to %s: %v\n", target, err)
+		return
+	}
+	defer func() { _ = server.Close() }()
+
+	var wg sync.WaitGroup
+	copyHalf := func(dst, src net.Conn) {
+		if _, err := io.Copy(dst, src); err != nil {
+			// A broken connection ends both directions.
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
+		// src finished sending; pass that on and let the other direction drain.
+		if tcp, ok := dst.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+	}
+	wg.Go(func() { copyHalf(server, client) })
+	wg.Go(func() { copyHalf(client, server) })
+	wg.Wait()
 }
 
 func printGUIFields(fields [][2]string) {
